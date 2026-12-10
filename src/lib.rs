@@ -1389,13 +1389,14 @@ fn read_ftyp<T: Read>(src: &mut BMFFBox<T>) -> Result<FileTypeBox> {
     })
 }
 
-#[cfg_attr(debug_assertions, track_caller)]
 fn check_parser_state<T>(left: &Take<T>) -> Result<(), Error> {
-    let limit = left.limit();
-    if limit == 0 {
+    // VIPER-PATCH(check-parser-state-error): a box whose content ends early
+    // (a truncated file, or a child box past its parent) is bad input, not a
+    // broken invariant: every build returns the error, where builds with
+    // debug assertions panicked in a `debug_assert_eq!` first.
+    if left.limit() == 0 {
         Ok(())
     } else {
-        debug_assert_eq!(0, limit, "bad parser state bytes left");
         Err(Error::InvalidData("unread box content or bad parser sync"))
     }
 }
