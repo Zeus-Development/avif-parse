@@ -544,12 +544,37 @@ struct BMFFBox<T> {
     content: Take<T>,
 }
 
+// VIPER-PATCH(reserve-held-bytes): what is reserved follows the bytes the
+// reader holds, never the size or count a box declares: a 17-byte file whose
+// `ftyp` box said 4 GiB reserved 4 GiB. A box's content is read
+// `READ_CHUNK` bytes at a time, each chunk reserved as it is read, and a
+// declared count preallocates at most `PREALLOCATED_ENTRIES` entries, the
+// rest growing as entries are read.
+const READ_CHUNK: u64 = 64 * 1024;
+const PREALLOCATED_ENTRIES: usize = 64;
+
+/// VIPER-PATCH(reserve-held-bytes): the capacity to reserve for `count`
+/// entries a box declares, before any is read.
+fn entries_capacity(count: usize) -> usize {
+    count.min(PREALLOCATED_ENTRIES)
+}
+
 impl<T: Read> BMFFBox<T> {
     fn read_into_try_vec(&mut self) -> std::io::Result<TryVec<u8>> {
+        // VIPER-PATCH(reserve-held-bytes): a chunk at a time, up to the
+        // box's size or the end of the reader, whichever comes first.
         let mut vec = std::vec::Vec::new();
-        vec.try_reserve_exact(self.content.limit() as usize)
-            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
-        self.content.read_to_end(&mut vec)?; // The default impl
+        loop {
+            let chunk = self.content.limit().min(READ_CHUNK);
+            if chunk == 0 {
+                break;
+            }
+            vec.try_reserve(chunk as usize)
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+            if (&mut self.content).take(chunk).read_to_end(&mut vec)? == 0 {
+                break;
+            }
+        }
         Ok(vec.into())
     }
 }
@@ -568,12 +593,15 @@ fn box_read_to_end() {
 
 #[test]
 fn box_read_to_end_oom() {
+    // VIPER-PATCH(reserve-held-bytes): a box declaring more bytes than the
+    // reader holds reads what it holds, reserving no more than that.
     let tmp = &mut b"1234567890".as_slice();
     let mut src = BMFFBox {
         head: BoxHeader { name: BoxType::FileTypeBox, size: 5, offset: 0 },
         content: <_ as Read>::take(tmp, usize::MAX.try_into().expect("usize < u64")),
     };
-    assert!(src.read_into_try_vec().is_err());
+    let buf = src.read_into_try_vec().unwrap();
+    assert_eq!(buf, b"1234567890".as_ref());
 }
 
 struct BoxIter<T> {
@@ -974,7 +1002,8 @@ fn read_iinf<T: Read>(src: &mut BMFFBox<T>) -> Result<TryVec<ItemInfoEntry>> {
     } else {
         be_u32(src)?.to_usize()
     };
-    let mut item_infos = TryVec::with_capacity(entry_count)?;
+    // VIPER-PATCH(reserve-held-bytes): not the declared count.
+    let mut item_infos = TryVec::with_capacity(entries_capacity(entry_count))?;
 
     let mut iter = src.box_iter();
     while let Some(mut b) = iter.next_box()? {
@@ -1282,7 +1311,8 @@ fn read_iloc<T: Read>(src: &mut BMFFBox<T>) -> Result<TryVec<ItemLocationBoxItem
         IlocVersion::Two => iloc.read_u32(32)?,
     };
 
-    let mut items = TryVec::with_capacity(item_count.to_usize())?;
+    // VIPER-PATCH(reserve-held-bytes): not the declared count.
+    let mut items = TryVec::with_capacity(entries_capacity(item_count.to_usize()))?;
 
     for _ in 0..item_count {
         let item_id = match version {
@@ -1321,7 +1351,8 @@ fn read_iloc<T: Read>(src: &mut BMFFBox<T>) -> Result<TryVec<ItemLocationBoxItem
             return Err(Error::InvalidData("extent_count must have a value 1 or greater per ISO 14496-12:2015 § 8.11.3.3"));
         }
 
-        let mut extents = TryVec::with_capacity(extent_count.to_usize())?;
+        // VIPER-PATCH(reserve-held-bytes): not the declared count.
+        let mut extents = TryVec::with_capacity(entries_capacity(extent_count.to_usize()))?;
 
         for _ in 0..extent_count {
             // Parsed but currently ignored, see `ItemLocationBoxExtent`
@@ -1378,7 +1409,8 @@ fn read_ftyp<T: Read>(src: &mut BMFFBox<T>) -> Result<FileTypeBox> {
     }
     // Is a brand_count of zero valid?
     let brand_count = bytes_left / 4;
-    let mut brands = TryVec::with_capacity(brand_count.try_into()?)?;
+    // VIPER-PATCH(reserve-held-bytes): not the count the box's size implies.
+    let mut brands = TryVec::with_capacity(entries_capacity(brand_count.try_into()?))?;
     for _ in 0..brand_count {
         brands.push(be_u32(src)?.into())?;
     }
